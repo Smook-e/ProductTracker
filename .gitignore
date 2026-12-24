@@ -1,7 +1,4 @@
 .env
-.venv
-__pycache__/
-*.pyc   
-docker-compose-dev.yml
-
-Dockerfile.dev
+/bin/
+*.test
+*.out
