@@ -1,8 +1,10 @@
 # Matches the project name the Python setup had, so the data volume is reused.
 name: producttracker
 
+# The image is built once, by "migrate", and reused by the other services.
 x-app: &app
-  build: .
+  image: producttracker-app
+  pull_policy: never
   env_file: .env
   restart: unless-stopped
 
@@ -26,6 +28,7 @@ services:
 
   migrate:
     build: .
+    image: producttracker-app
     command: ["/usr/local/bin/goose", "up"]
     environment:
       GOOSE_DRIVER: postgres

@@ -9,7 +9,8 @@ RUN CGO_ENABLED=0 GOBIN=/out go install \
     github.com/pressly/goose/v3/cmd/goose@v3.30.2
 
 # One image holds every program; docker-compose picks which one to run.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM alpine:3.22
 COPY --from=build /out/ /usr/local/bin/
 COPY db/migrations /migrations
+USER nobody
 CMD ["/usr/local/bin/api"]
