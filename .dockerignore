@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+*.pem
+*.log
+bin/
+Dockerfile
+docker-compose.yml
+.dockerignore

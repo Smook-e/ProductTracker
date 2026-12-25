@@ -1,113 +1,131 @@
 # ProductTracker
 
-A backend system for tracking product prices across multiple e-commerce websites. Users submit a product URL, the system scrapes and stores the data, and automated background workers refresh prices daily without blocking API requests.
+A backend system for tracking product prices across multiple e-commerce websites. Users submit a product URL, the system scrapes and stores the data, and background workers refresh prices every two hours without blocking API requests.
 
 ProductTracker began as a small tool to help me monitor the prices of PC components while planning my own desktop build. As I continued developing it, I treated it as an opportunity to explore scalable backend architecture, eventually adding distributed task processing, Redis caching, scheduled workers, and support for multiple e-commerce websites.
 
+It was first written in Python with FastAPI (see the `main` branch) and then rewritten in Go.
+
 ## Stack
 
-- **FastAPI** — async REST API
-- **PostgreSQL** — relational database
-- **SQLAlchemy** — async ORM
-- **Alembic** — schema migrations
-- **Celery + Celery Beat** — distributed task queue and scheduler
-- **Redis** — message broker and response cache
-- **Docker + Docker Compose** — containerized multi-service deployment
+- **Go** with **chi** and **Huma** (REST API and OpenAPI docs)
+- **PostgreSQL** with **pgx**, **sqlc** (typed queries) and **goose** (migrations)
+- **asynq** (task queue and scheduler on Redis)
+- **Redis** (broker and response cache)
+- **goquery** (scraping)
+- **Docker Compose**
 
-## Architecture
+## Layout
 
-- **Factory Pattern scraper** — config-driven CSS selectors per domain, extensible to new stores without writing new logic
-- **Many-to-many user-product schema** — a product is stored once regardless of how many users track it, eliminating redundant scraping
-- **Celery workers** — scraping is offloaded to background workers so POST /products returns immediately
-- **Celery Beat** — triggers daily price refresh jobs across all tracked products
-- **Redis cache** — GET /products responses are cached, reducing database load
-
-## API Endpoints
-
-| Method | Endpoint | Description | Auth |
-|--------|----------|-------------|------|
-| POST | `/auth/register` | Register a new user | No |
-| POST | `/auth/login` | Login and receive JWT | No |
-| POST | `/products` | Submit a URL to track | Yes |
-| GET | `/products` | List all tracked products | No |
-| GET | `/products/me` | List products tracked by current user | Yes |
-| GET | `/products/{id}` | Get product detail | No |
-| DELETE | `/products/me/{id}` | Stop tracking a product | Yes |
-
-Full interactive docs available at `/docs` once running.
-
-## Setup
-
-### Prerequisites
-
-- Docker
-- Docker Compose
-
-### Environment Variables
-
-Create a `.env` file in the project root (or use the example.env):
-
-```env
-DATABASE_URL=postgresql://postgres:password@postgres:5432/tracker
-ASYNC_DATABASE_URL=postgresql+asyncpg://postgres:password@postgres:5432/tracker
-POSTGRES_DB=tracker
-REDIS_URL=redis://redis:6379/0
-
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=password
-
-SECRET_KEY=your-secret-key
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=30
 ```
-Or you can rename the existing `example.env` file to `.env`
-```bash
-cp .env.example .env
+cmd/api, cmd/worker, cmd/scheduler   the three programs
+internal/httpapi                     routes, validation, authentication
+internal/tasks                       background jobs
+internal/scraper                     store selectors and price parsing
+internal/store                       data access (sqlc code in store/sqlc)
+internal/auth, cache, config, app
+db/migrations, db/queries            SQL
 ```
-### Run with Docker Compose
+
+## Endpoints
+
+| Method | Path | Description | Auth |
+|--------|------|-------------|------|
+| POST | `/users` | Create an account | No |
+| POST | `/auth/login` | Get a token (form-encoded) | No |
+| GET, PUT, DELETE | `/users/me` | Read, update or delete your account | Yes |
+| POST | `/products` | Track a product URL | Yes |
+| GET | `/products` | All products, most watched first | No |
+| GET | `/products/me` | Products you track | Yes |
+| GET | `/products/by-url?url=` | Find a product by URL | No |
+| GET | `/products/{id}` | One product | No |
+| DELETE | `/products/me/{id}` | Stop tracking | Yes |
+
+Interactive docs are at `/docs`, the OpenAPI document at `/openapi.json`. Prices are integer cents.
+
+## Run
 
 ```bash
-docker-compose up --build
+cp .example.env .env      # then set SECRET_KEY
+docker compose up --build
 ```
 
-This starts four services:
-- `fastapi` on port `8000`
-- `postgres` on port `5432`
-- `redis` on port `6379`
-- `celery` worker
-- `celery-beat` scheduler
+The API listens on `http://localhost:8000`.
 
-API will be available at `http://localhost:8000`
-Interactive docs at `http://localhost:8000/docs`
-
-### Run Locally (without Docker)
+Without Docker you need Go 1.26.10+, PostgreSQL and Redis. Point the URLs in `.env` at `localhost`, then:
 
 ```bash
-pip install -r requirements.txt
+set -a; source .env; set +a
+go run github.com/pressly/goose/v3/cmd/goose@v3.30.2 -dir db/migrations postgres "$DATABASE_URL" up
 
-# Terminal 1
-fastapi dev main.py
-
-# Terminal 2
-celery -A celery_app worker --loglevel=info
-
-# Terminal 3
-celery -A celery_app beat --loglevel=info
+go run ./cmd/api          # one terminal each
+go run ./cmd/worker
+go run ./cmd/scheduler    # run exactly one
 ```
 
-## Adding a New Store
+## Test
 
-Add a new entry to `scraper/config.py`:
-
-```python
-SCRAPERS = {
-    "example-store.com": {
-        "title": "h1.product-title",
-        "price": "span.price",
-        "image_url": "img.product-image"
-    }
-}
+```bash
+go test ./...
 ```
 
-No other code changes needed.
-# ProductTracker
+Tests that need a server are skipped unless you provide one. Use a throwaway database: they create and drop schemas named `test_*`.
+
+```bash
+TEST_DATABASE_URL='postgres://postgres:password@localhost:5432/scratch?sslmode=disable' \
+TEST_REDIS_URL='redis://localhost:6379/15' \
+go test ./...
+```
+
+After changing a query or migration, regenerate the data layer with [sqlc](https://sqlc.dev) 1.32: `sqlc generate`.
+
+## Upgrading from the Python version
+
+1. Back up the database: `docker compose exec postgres pg_dump -U postgres producttracker > backup.sql`
+2. In `.env`, delete `ASYNC_DATABASE_URL` and change `DATABASE_URL` to the `postgres://` form shown in `.example.env`. Keep your database name, password and `SECRET_KEY`.
+3. `docker compose up --build --remove-orphans`
+
+The migrations keep existing tables. They merge products that share a URL and make the URL unique. Existing passwords and unexpired tokens keep working.
+
+Prices stored by the Python version may be wrong (see below). They are not rewritten.
+
+## Behaviour changes
+
+Security:
+
+- Users can read and change only their own account (`/users/me`). The public user list is gone.
+- `DELETE /products/{id}` is gone, because any user could remove anyone's product.
+- Only the listed stores are fetched, including across redirects.
+- Tokens are no longer logged.
+
+Fixes:
+
+- `3,699.00` was read as 3.69, and `19.99` became 1998 cents.
+- hardwaremarket.net products could only be read while on sale.
+- Amazon prices lost their fraction.
+- One failed database write could abort a whole refresh batch.
+- Refreshed prices now clear the cache.
+
+API differences:
+
+- Sign-up takes `password` (was `password_hash`), with at least 8 characters.
+- Validation errors are `422` in Huma's `application/problem+json` format, and unknown JSON fields are rejected.
+- `POST /products` rejects unsupported stores immediately instead of failing later in the worker.
+- Failed scrapes of new products are retried up to 3 times when the error looks temporary.
+- `/products/me` and `/products/{id}` no longer write to the cache.
+- Timestamps may be formatted slightly differently (RFC 3339, `Z` for UTC).
+
+Not ported: changing a password (the Python route never accepted it).
+
+## Supported stores
+
+Amazon (`.eg`, `.com`, `.co.uk`, `.de`, `.fr`, `.it`, `.es`, `.ae`, `.sa`, `.ca`), sigma-computer.com and hardwaremarket.net.
+
+To add one, edit `internal/scraper/stores.go`: give it a title selector, a price function and an image function, add its host to `stores`, and add an HTML fixture to the tests.
+
+## Known gaps
+
+- There is no way to ask whether a submitted URL succeeded. Check the worker logs.
+- Products with no watchers are still refreshed.
+- `GET /products` is not paginated.
+- There is no rate limiting.
